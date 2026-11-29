@@ -16,11 +16,18 @@ M1 时的约束是「不加日志、不加事件」；M2 的 c 轮解冻了这�
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from pop_engine.llm import LLMProvider
 from pop_engine.tools import ToolRegistry
 from pop_engine.types import Message, RunResult, StepEvent
+
+type BeforeModel = Callable[[int, list[Message]], list[Message]]
+"""T1 插槽的类型：`(step, messages) -> messages`。
+
+M4 第 2 关定形。三个决定都写进了 `run()` 的 docstring（插槽一节）：
+账本派重新绑定、每步都调包括第 1 步、返回 None 直接拒绝。
+"""
 
 
 def _elapsed_ms(started: float) -> float:
@@ -40,12 +47,20 @@ class AgentLoop:
     会反复调用它，这一点是前提。
     """
 
-    def __init__(self, provider: LLMProvider, tools: ToolRegistry, *, max_steps: int = 8) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        tools: ToolRegistry,
+        *,
+        max_steps: int = 8,
+        before_model: BeforeModel | None = None,
+    ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps 必须至少为 1")
         self.provider = provider
         self.tools = tools
         self.max_steps = max_steps
+        self.before_model = before_model
 
     def run(self, initial_messages: Sequence[Message]) -> RunResult:
         """跑完一轮，返回结局。
@@ -78,6 +93,30 @@ class AgentLoop:
 
         `messages = list(initial_messages)` 那一步也不是顺手写的：它是
         「不修改入参」这条不变量的**唯一实现**（调用方传进来的 list 跑完不变）。
+
+        ── T1 插槽：before_model（2026-11-29，M4 第 2 关）──
+
+        每一步模型调用前都会调它，签名 `(step, messages) -> messages`，
+        **包括第 1 步**。`step` 与 `max_steps` 同一套计数（1 起）。
+
+        账本派语义：**返回值就是新账本**，循环 `messages = 返回值` 重新绑定，
+        不是建议，是决定。「能压」跟「不是第 1 步」是两回事 —— `run` 允许
+        续跑时入参带完整历史，第 1 步往往正是 token 水位最高的时刻
+        （waku 的 trim 跳过第 1 步是因为它的 session 已经预折叠过，
+        我们不预折叠，所以不能照抄）。什么时候压归钩子判（水位），
+        loop 只保证每一步都给机会。
+
+        返回 `None` 直接 `ValueError`：重新绑定语义下 None 不是合法账本，
+        静默收下会让它一路走到 provider 内部才炸 —— 和空入参守卫同一理由。
+
+        钩子抛的异常**不吞、不转**（不进 provider.chat 那个 try）：
+        模型调用失败是引擎可建模的失败（转 failed/error），
+        投影函数炸是调用方代码炸，替它翻译等于掩盖现场。
+
+        这个插槽在 LVP 里是**投影函数**（P）：它决定"这一步发什么"，
+        不动账本的证据 —— 证据在 `events`（M2 起累积），M4 第 3 关
+        `on_message` 落盘后在线程文件里。不挂钩子时零侵入，
+        行为与没有这个插槽逐字节一致。
 
         ── 预算语义（2026-11-12 钉死，M3 对比有效性的前提）──
 
@@ -126,6 +165,19 @@ class AgentLoop:
 
         for step in range(1, self.max_steps + 1):
             started = time.perf_counter()
+
+            # T1 插槽：账本交出去，投影后的回来。重新绑定（messages = 返回值）
+            # 是账本派的全部实现 —— 语义、None 拒绝、异常不吞的理由都在
+            # run() docstring 的插槽一节，那里是权威，这里不重复。
+            if self.before_model is not None:
+                projected = self.before_model(step, messages)
+                if projected is None:
+                    raise ValueError(
+                        "before_model 返回了 None：重新绑定语义下返回值就是新账本，"
+                        "不操作请原样返回 messages，不能返回 None"
+                    )
+                messages = projected
+
             try:
                 response = self.provider.chat(list(messages), tool_specs)
             except Exception as exc:
