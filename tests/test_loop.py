@@ -14,6 +14,7 @@ from fakes import (
     ScriptedProvider,
     assistant_text,
     assistant_tool_calls,
+    user_message,
 )
 
 from pop_engine.loop import AgentLoop
@@ -30,7 +31,7 @@ def test_a_end_turn_immediately() -> None:
     """模型一次就结束：循环跑一圈就退出，不再多调一次模型。"""
     provider = ScriptedProvider([assistant_text("你好，我是模型。")])
 
-    result = _loop(provider).run("你好")
+    result = _loop(provider).run([user_message("你好")])
 
     assert result.status == "ok"
     assert result.stop_reason == "end_turn"
@@ -66,7 +67,7 @@ def test_b_two_tool_calls_then_end_turn() -> None:
         ]
     )
 
-    result = _loop(provider).run("帮我算 1+2 和 10+20")
+    result = _loop(provider).run([user_message("帮我算 1+2 和 10+20")])
 
     assert result.status == "ok"
     assert result.stop_reason == "end_turn"
@@ -105,7 +106,7 @@ def test_c_stop_at_max_steps() -> None:
     ]
     provider = ScriptedProvider(forever)
 
-    result = _loop(provider, max_steps=3).run("永动机")
+    result = _loop(provider, max_steps=3).run([user_message("永动机")])
 
     assert result.status == "failed"
     assert result.stop_reason == "max_steps"
@@ -119,7 +120,7 @@ def test_d_provider_exception_is_captured() -> None:
     """模型层抛异常：循环不死，失败可读，现场保留。"""
     provider = ScriptedProvider([RuntimeError("connection reset by peer")])
 
-    result = _loop(provider).run("你好")
+    result = _loop(provider).run([user_message("你好")])
 
     assert result.status == "failed"
     assert result.stop_reason == "error"
@@ -145,7 +146,7 @@ def test_e_tool_failure_is_fed_back_and_loop_survives() -> None:
     )
     loop = AgentLoop(provider, ToolRegistry([AddTool(), BoomTool()]), max_steps=5)
 
-    result = loop.run("试试那个会炸的工具")
+    result = loop.run([user_message("试试那个会炸的工具")])
 
     assert result.status == "ok"  # 循环活着走完了
     assert result.steps == 2
@@ -186,7 +187,7 @@ def test_f_unknown_stop_reason_stops_immediately() -> None:
     )
     loop = AgentLoop(provider, ToolRegistry([AddTool()]), max_steps=8)
 
-    result = loop.run("随便问点什么")
+    result = loop.run([user_message("随便问点什么")])
 
     assert result.status == "failed"
     assert result.stop_reason == "error"
@@ -203,7 +204,7 @@ def test_g_end_turn_records_one_model_event() -> None:
     """
     provider = ScriptedProvider([assistant_text("你好。")])
 
-    result = _loop(provider).run("打个招呼")
+    result = _loop(provider).run([user_message("打个招呼")])
 
     assert len(result.events) == 1
     event = result.events[0]
@@ -229,7 +230,7 @@ def test_h_tool_call_records_start_and_end_in_order() -> None:
         ]
     )
 
-    result = _loop(provider).run("1 加 2 等于几")
+    result = _loop(provider).run([user_message("1 加 2 等于几")])
 
     assert [event.kind for event in result.events] == [
         "model",
@@ -259,7 +260,7 @@ def test_i_tool_failure_is_visible_as_is_error() -> None:
     )
     loop = AgentLoop(provider, ToolRegistry([AddTool(), BoomTool()]))
 
-    result = loop.run("试试那个会炸的工具")
+    result = loop.run([user_message("试试那个会炸的工具")])
 
     end = result.events[2]
     assert end.kind == "tool_end"
@@ -274,7 +275,7 @@ def test_j_provider_exception_still_records_an_event() -> None:
     """
     provider = ScriptedProvider([RuntimeError("connection reset by peer")])
 
-    result = _loop(provider).run("随便问问")
+    result = _loop(provider).run([user_message("随便问问")])
 
     assert len(result.events) == 1
     event = result.events[0]
@@ -303,7 +304,7 @@ def test_k_last_step_end_turn_still_succeeds() -> None:
     ]
     provider = ScriptedProvider(calls)
 
-    result = _loop(provider, max_steps=3).run("数到三")
+    result = _loop(provider, max_steps=3).run([user_message("数到三")])
 
     assert result.status == "ok"
     assert result.stop_reason == "end_turn"
@@ -339,7 +340,7 @@ def test_l_last_step_tool_use_leaves_an_orphan_side_effect() -> None:
     provider = ScriptedProvider([_count_call(i) for i in range(10)])
     loop = AgentLoop(provider, ToolRegistry([counter]), max_steps=3)
 
-    result = loop.run("一直数")
+    result = loop.run([user_message("一直数")])
 
     assert result.status == "failed"
     assert result.stop_reason == "max_steps"
@@ -375,10 +376,110 @@ def test_l2_orphan_side_effect_is_only_at_the_boundary() -> None:
     )
     loop = AgentLoop(provider, ToolRegistry([counter]), max_steps=5)
 
-    result = loop.run("数一次")
+    result = loop.run([user_message("数一次")])
 
     assert result.status == "ok"
     assert len(counter.calls) == 1
     # 第 2 次调用时，模型确实看见了上一次的工具结果
     second_messages, _ = provider.calls[1]
     assert any(m.role == "tool" for m in second_messages)
+
+
+# ---------------------------------------------------------------- M4 第 2 关：T1 插槽
+def test_before_model_called_each_step_with_step_number() -> None:
+    """每一步模型调用前都会调钩子，step 与 max_steps 同一套计数。
+
+    钉两条：① 包括第 1 步 —— 入参允许带完整历史（续跑场景），
+    第 1 步往往 token 水位最高，跳过它等于在最该压的时刻不压；
+    ② 钩子收到的是**当时**的账本：第 2 次必须已含 assistant 和 tool。
+    """
+    provider = ScriptedProvider(
+        [
+            assistant_tool_calls(ToolCall(id="c1", name="add", arguments={"a": 1, "b": 2})),
+            assistant_text("算完了"),
+        ]
+    )
+    seen: list[tuple[int, list[str]]] = []
+
+    def spy(step: int, messages: list[Message]) -> list[Message]:
+        seen.append((step, [m.role for m in messages]))
+        return messages
+
+    loop = AgentLoop(provider, ToolRegistry([AddTool()]), before_model=spy)
+    result = loop.run([user_message("算 1+2")])
+
+    assert result.status == "ok"
+    assert seen == [
+        (1, ["user"]),
+        (2, ["user", "assistant", "tool"]),
+    ]
+
+
+def test_before_model_rebinds_what_provider_and_result_see() -> None:
+    """重新绑定：provider 实际收到的、RunResult 交出的，都是投影后的账本。
+
+    账本派下钩子的返回值不是建议而是决定 —— 这条测试把"决定"钉在
+    两个消费方上：模型侧（provider.calls）和出口侧（result.messages）。
+    问题 1 的「不修改入参」不变量在挂钩子时依然成立。
+    """
+    provider = ScriptedProvider([assistant_text("看到了")])
+
+    def rebind(step: int, messages: list[Message]) -> list[Message]:
+        return [Message(role="user", content=f"[投影] {messages[0].content}"), *messages[1:]]
+
+    loop = AgentLoop(provider, ToolRegistry([AddTool()]), before_model=rebind)
+    initial = [user_message("原始输入")]
+    result = loop.run(initial)
+
+    seen_messages, _ = provider.calls[0]
+    assert seen_messages[0].content == "[投影] 原始输入"
+    assert result.messages[0].content == "[投影] 原始输入"
+    # 重绑定只换 loop 内部的变量，调用方的入参原样
+    assert initial[0].content == "原始输入"
+
+
+def test_before_model_none_is_rejected() -> None:
+    """钩子返回 None 直接 ValueError：重新绑定语义下 None 不是合法账本。
+
+    静默收下 None 会让它一路走进 provider 内部才炸 —— 和空入参守卫
+    同一个理由：错误必须死在现场。type: ignore 是故意的，
+    模拟的就是"绕过类型检查的动态场景"。
+    """
+
+    def returns_none(step: int, messages: list[Message]) -> list[Message]:
+        return None  # type: ignore[return-value]
+
+    provider = ScriptedProvider([assistant_text("不会走到这")])
+    loop = AgentLoop(provider, ToolRegistry([AddTool()]), before_model=returns_none)
+
+    with pytest.raises(ValueError, match="before_model"):
+        loop.run([user_message("hi")])
+
+
+def test_before_model_step_one_receives_full_history() -> None:
+    """续跑场景：第 1 步就收到完整历史，且当场压掉。
+
+    run(initial_messages) 的入参就是历史 —— 若照抄 waku 的
+    "第 2 次迭代才开始压"，这个场景永远压不到（它只有 1 次调用）。
+    """
+    history = [
+        user_message("第一轮问题"),
+        Message(role="assistant", content="第一轮回答"),
+        user_message("第二轮问题"),
+    ]
+    provider = ScriptedProvider([assistant_text("看到了")])
+    seen: list[tuple[int, list[str]]] = []
+
+    def compact(step: int, messages: list[Message]) -> list[Message]:
+        seen.append((step, [m.role for m in messages]))
+        return [messages[-1]]  # 只留最后一条
+
+    loop = AgentLoop(provider, ToolRegistry([AddTool()]), before_model=compact)
+    result = loop.run(history)
+
+    assert result.status == "ok"
+    assert seen == [(1, ["user", "assistant", "user"])]
+    # provider 只看到投影后的 1 条
+    seen_messages, _ = provider.calls[0]
+    assert len(seen_messages) == 1
+    assert seen_messages[0].content == "第二轮问题"
