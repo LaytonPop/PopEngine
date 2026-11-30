@@ -483,3 +483,56 @@ def test_before_model_step_one_receives_full_history() -> None:
     seen_messages, _ = provider.calls[0]
     assert len(seen_messages) == 1
     assert seen_messages[0].content == "第二轮问题"
+
+
+# ------------------------------------------------- T3/T6 观测点 on_message
+def test_on_messages_reports_only_loop_produced() -> None:
+    """只报 loop 自己 append 的：入参里的 user / assistant 一律不触发。
+
+    入参特意放一条 assistant —— 只给两条 user 的话，一个「跳过
+    role=user 的入参」的错误实现也能过，钉不住「入参一律不报」。
+    回调里记下当时的模型调用次数，同时钉住「立即调，不攒批」：
+    assistant #1 和 tool 都发生在第 2 次模型调用之前。
+    """
+
+    call = ToolCall(id="c1", name="count", arguments={})
+    provider = ScriptedProvider([assistant_tool_calls(call), assistant_text("好了")])
+    seen: list[tuple[str, int]] = []
+
+    def on_message(message: Message) -> None:
+        seen.append((message.role, len(provider.calls)))
+
+    loop = AgentLoop(provider, ToolRegistry([CountingTool()]), on_message=on_message)
+    result = loop.run(
+        [
+            user_message("上一轮"),
+            Message(role="assistant", content="上一轮的回答"),
+            user_message("继续"),
+        ]
+    )
+
+    assert result.status == "ok"
+    assert seen == [("assistant", 1), ("tool", 1), ("assistant", 2)]
+
+
+def test_on_message_exception_propagates() -> None:
+    """钩子抛的异常从 run() 冒出来，且死在回调点：工具没跑、模型没再调。
+
+    落盘回调失败宁可 run 死 —— 与 before_model 同一哲学。
+    """
+    call = ToolCall(id="c1", name="count", arguments={})
+    provider = ScriptedProvider([assistant_tool_calls(call), assistant_text("好了")])
+    tool = CountingTool()
+    seen: list[Message] = []
+
+    def on_message(message: Message) -> None:
+        seen.append(message)
+        raise RuntimeError("落盘失败")
+
+    loop = AgentLoop(provider, ToolRegistry([tool]), on_message=on_message)
+    with pytest.raises(RuntimeError, match="落盘失败"):
+        loop.run([user_message("继续")])
+
+    assert [m.role for m in seen] == ["assistant"]
+    assert len(provider.calls) == 1  # 第 2 次模型调用没发生
+    assert tool.calls == []  # 工具执行在回调之后，没跑到
