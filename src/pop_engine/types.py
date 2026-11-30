@@ -23,7 +23,7 @@ LLMStopReason = Literal["end_turn", "tool_use", "unknown"]
 
 # 一次 run 停下来的原因（loop 层的词汇）。
 # "tool_use" 不在里面：模型要工具不是终点，是继续跑的理由。
-RunStopReason = Literal["end_turn", "max_steps", "error"]
+RunStopReason = Literal["end_turn", "max_steps", "error", "stopped"]
 
 Role = Literal["system", "user", "assistant", "tool"]
 

@@ -6,6 +6,8 @@
 跑法：`uv run pytest tests/test_loop.py -v`
 """
 
+from collections.abc import Sequence
+
 import pytest
 from fakes import (
     AddTool,
@@ -536,3 +538,125 @@ def test_on_message_exception_propagates() -> None:
     assert [m.role for m in seen] == ["assistant"]
     assert len(provider.calls) == 1  # 第 2 次模型调用没发生
     assert tool.calls == []  # 工具执行在回调之后，没跑到
+
+# ------------------------------------------------- T4 观测点 should_stop
+
+def test_should_stop_fires_before_tool_execution() -> None:
+    """返回非空理由时当场 ok/stopped 收工：本步工具零执行，后续模型零调用。"""
+    call = ToolCall(id="c1", name="count", arguments={})
+    provider = ScriptedProvider([assistant_tool_calls(call), assistant_text("不会走到这")])
+    tool = CountingTool()
+
+    def stop_now(step: int, response: LLMResponse, messages: Sequence[Message]) -> str | None:
+        return "连续同参，熔断"
+
+    loop = AgentLoop(provider, ToolRegistry([tool]), should_stop=stop_now)
+    result = loop.run([user_message("开始")])
+
+    assert result.status == "ok"
+    assert result.stop_reason == "stopped"
+    assert result.final_text == ""
+    assert result.steps == 1
+    assert result.error == "连续同参，熔断"
+    assert tool.calls == []  # 拦在副作用之前：工具一次没跑
+    assert len(provider.calls) == 1  # 第 2 步模型没调
+    assert [e.kind for e in result.events] == ["model"]  # 事件不虚胖
+
+def test_should_stop_none_or_empty_continues() -> None:
+    """返回 None 或空串都不停；且 end_turn 步已经在前面收工，不会问到 should_stop。"""
+    call1 = ToolCall(id="c1", name="count", arguments={})
+    call2 = ToolCall(id="c2", name="count", arguments={})
+    provider = ScriptedProvider(
+        [assistant_tool_calls(call1), assistant_tool_calls(call2), assistant_text("搞定")]
+    )
+    tool = CountingTool()
+    answers: list[str | None] = [None, ""]
+    called_steps: list[int] = []
+
+    def keep_going(step: int, response: LLMResponse, messages: Sequence[Message]) -> str | None:
+        called_steps.append(step)
+        return answers[step - 1]
+
+    loop = AgentLoop(provider, ToolRegistry([tool]), should_stop=keep_going)
+    result = loop.run([user_message("开始")])
+
+    assert result.status == "ok"
+    assert result.stop_reason == "end_turn"
+    assert result.final_text == "搞定"
+    assert result.steps == 3
+    assert len(tool.calls) == 2
+    assert called_steps == [1, 2]  # 第 3 步是 end_turn，不调 should_stop
+
+def test_should_stop_receives_step_response_and_live_messages() -> None:
+    """第 2 步触发时，钩子看到的是当时的账本。
+
+    已含第 1 步的 assistant+tool，以及本步刚 append 的 assistant ——
+    钉住调用点在 append 之后、工具循环之前。
+    """
+    call1 = ToolCall(id="c1", name="count", arguments={})
+    call2 = ToolCall(id="c2", name="count", arguments={})
+    provider = ScriptedProvider([assistant_tool_calls(call1), assistant_tool_calls(call2)])
+    tool = CountingTool()
+    seen: list[tuple[int, str, list[str]]] = []
+
+    def stop_on_step_two(
+        step: int, response: LLMResponse, messages: Sequence[Message]
+    ) -> str | None:
+        seen.append((step, response.stop_reason, [m.role for m in messages]))
+        return "第二步够了" if step == 2 else None
+
+    loop = AgentLoop(provider, ToolRegistry([tool]), should_stop=stop_on_step_two)
+    result = loop.run([user_message("查一下")])
+
+    assert result.status == "ok"
+    assert result.stop_reason == "stopped"
+    assert result.steps == 2
+    assert result.error == "第二步够了"
+    assert seen == [
+        (1, "tool_use", ["user", "assistant"]),
+        (2, "tool_use", ["user", "assistant", "tool", "assistant"]),
+    ]
+    assert len(tool.calls) == 1  # 第 1 步跑了，第 2 步被拦下
+
+def test_should_stop_exception_propagates() -> None:
+    """钩子抛的异常不吞、不转 failed/error，且当场中断不跑工具。"""
+    call = ToolCall(id="c1", name="count", arguments={})
+    provider = ScriptedProvider([assistant_tool_calls(call), assistant_text("不会走到这")])
+    tool = CountingTool()
+
+    def broken_policy(step: int, response: LLMResponse, messages: Sequence[Message]) -> str | None:
+        raise RuntimeError("策略崩了")
+
+    loop = AgentLoop(provider, ToolRegistry([tool]), should_stop=broken_policy)
+    with pytest.raises(RuntimeError, match="策略崩了"):
+        loop.run([user_message("开始")])
+
+    assert len(provider.calls) == 1
+    assert tool.calls == []
+
+
+def test_should_stop_wins_over_max_steps_at_the_last_step() -> None:
+    """撞线那步同时命中 should_stop：报 stopped，不报 max_steps。
+
+    2026-11-28 §五 拍板。这条优先级是 should_stop 能「救场」的唯一理由 ——
+    若 stopped 输给 max_steps，政策就永远无法把一次将要失败的 run 判成成功。
+    实现上它成立是因为 should_stop 排在工具循环之前，第 N 步（撞线的那步）
+    照样会被问到；问题 5 撤走撞线步的工具说明书之后，这条更关键。
+    """
+    call = ToolCall(id="c1", name="count", arguments={})
+    provider = ScriptedProvider([assistant_tool_calls(call) for _ in range(2)])
+    tool = CountingTool()
+
+    def stop_at_last(step: int, response: LLMResponse, messages: Sequence[Message]) -> str | None:
+        return "够了" if step == 2 else None
+
+    loop = AgentLoop(
+        provider, ToolRegistry([tool]), max_steps=2, should_stop=stop_at_last
+    )
+    result = loop.run([user_message("开始")])
+
+    assert result.stop_reason == "stopped"  # 不是 max_steps
+    assert result.status == "ok"  # 不是 failed
+    assert result.steps == 2
+    assert result.error == "够了"
+    assert len(tool.calls) == 1  # 第 1 步跑了；第 2 步被拦，工具零执行
