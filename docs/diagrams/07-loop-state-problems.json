@@ -1,0 +1,321 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "PopEngine · 一次 run 的状态机（问题 1–5 站位）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "output": "07-loop-state-problems.html",
+    "views": [
+      {
+        "id": "landed",
+        "label": "已落变换：问题 1–3",
+        "focus": [
+          "t0",
+          "t1",
+          "chat",
+          "t3",
+          "t6"
+        ],
+        "note": "入口不造 user、调用前可投影、两处 append 实时回调。"
+      },
+      {
+        "id": "pending",
+        "label": "待改位置：问题 4 / 5",
+        "focus": [
+          "chat",
+          "t4",
+          "exit_ok",
+          "t6",
+          "exit_c"
+        ],
+        "note": "问题4 在 T4 开闸；问题5 在撞线步撤走 tool_specs。"
+      },
+      {
+        "id": "exits",
+        "label": "出口对照",
+        "focus": [
+          "exit_ok",
+          "exit_d",
+          "exit_b",
+          "exit_c"
+        ],
+        "note": "A/E 是 ok；B/C/D 是 failed。"
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "exits",
+      "label": "出口 · 五条 return（A/E 都是 ok，B/C/D 是 failed）",
+      "variant": "exception"
+    },
+    {
+      "id": "loop",
+      "label": "主循环 · for step in 1..max_steps（T0 → T6）"
+    }
+  ],
+  "phases": [
+    {
+      "id": "intake",
+      "label": "入口与投影",
+      "fromCol": 0,
+      "toCol": 1
+    },
+    {
+      "id": "model_step",
+      "label": "调模型与分支",
+      "fromCol": 2,
+      "toCol": 3,
+      "variant": "emphasis"
+    },
+    {
+      "id": "guard_tool",
+      "label": "停机闸与工具",
+      "fromCol": 4,
+      "toCol": 5,
+      "variant": "dashed"
+    }
+  ],
+  "groups": [
+    {
+      "id": "loop_body",
+      "label": "每步循环体",
+      "lane": "loop",
+      "fromCol": 1,
+      "toCol": 5,
+      "variant": "emphasis"
+    }
+  ],
+  "mainPath": [
+    "t0",
+    "t1",
+    "chat",
+    "t3",
+    "t4",
+    "t6"
+  ],
+  "nodes": [
+    {
+      "id": "t0",
+      "lane": "loop",
+      "col": 0,
+      "type": "frontend",
+      "label": "T0 · run(现场)",
+      "sublabel": "不造 user · 空抛错",
+      "tag": "问题1 ✅ 已落",
+      "width": 144
+    },
+    {
+      "id": "t1",
+      "lane": "loop",
+      "col": 1,
+      "type": "backend",
+      "label": "T1 · before_model",
+      "sublabel": "重绑定新账本",
+      "tag": "问题2 ✅ 已落",
+      "width": 144
+    },
+    {
+      "id": "chat",
+      "lane": "loop",
+      "col": 2,
+      "type": "backend",
+      "label": "T2 · provider.chat",
+      "sublabel": "现总传完整 specs",
+      "tag": "问题5 ⬜ 撞线禁工具",
+      "width": 144
+    },
+    {
+      "id": "t3",
+      "lane": "loop",
+      "col": 3,
+      "type": "messagebus",
+      "label": "T3 · append 回复",
+      "sublabel": "on_message + 看 reason",
+      "tag": "问题3 ✅ 已落",
+      "width": 144
+    },
+    {
+      "id": "t4",
+      "lane": "loop",
+      "col": 4,
+      "type": "security",
+      "label": "T4 · 停机槽 [空]",
+      "sublabel": "现无 should_stop 直通",
+      "tag": "问题4 ⬜ 下一步",
+      "width": 144
+    },
+    {
+      "id": "t6",
+      "lane": "loop",
+      "col": 5,
+      "type": "messagebus",
+      "label": "invoke → T6 落盘",
+      "sublabel": "副作用 + on_message",
+      "tag": "问题3 ✅ 已落",
+      "width": 144
+    },
+    {
+      "id": "exit_d",
+      "lane": "exits",
+      "col": 2,
+      "type": "security",
+      "label": "出口 D · 模型异常",
+      "sublabel": "failed / error",
+      "tag": "异常不往上冒",
+      "width": 144
+    },
+    {
+      "id": "exit_b",
+      "lane": "exits",
+      "col": 3,
+      "type": "security",
+      "label": "出口 B · unknown",
+      "sublabel": "failed / error",
+      "tag": "M3 补丁 · 不绕圈",
+      "width": 144
+    },
+    {
+      "id": "exit_c",
+      "lane": "exits",
+      "col": 5,
+      "type": "security",
+      "label": "出口 C · max_steps",
+      "sublabel": "撞线仍执行成孤儿",
+      "tag": "问题5 ⬜ 现存缺陷",
+      "width": 144
+    },
+    {
+      "id": "exit_ok",
+      "lane": "exits",
+      "col": 4,
+      "type": "backend",
+      "label": "出口 A/E · ok",
+      "sublabel": "end_turn 或 stopped（问题4）",
+      "tag": "两条 ok 出口",
+      "width": 144
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_t0_t1",
+      "from": "t0",
+      "to": "t1",
+      "role": "main"
+    },
+    {
+      "id": "e_t1_chat",
+      "from": "t1",
+      "to": "chat",
+      "role": "main"
+    },
+    {
+      "id": "e_chat_t3",
+      "from": "chat",
+      "to": "t3",
+      "role": "main"
+    },
+    {
+      "id": "e_t3_t4",
+      "from": "t3",
+      "to": "t4",
+      "label": "tool_use",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_t4_t6",
+      "from": "t4",
+      "to": "t6",
+      "label": "现直接放行",
+      "role": "main"
+    },
+    {
+      "id": "e_t3_ok",
+      "from": "t3",
+      "to": "exit_ok",
+      "label": "end_turn",
+      "variant": "emphasis",
+      "role": "branch"
+    },
+    {
+      "id": "e_chat_d",
+      "from": "chat",
+      "to": "exit_d",
+      "label": "抛异常",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "e_t3_b",
+      "from": "t3",
+      "to": "exit_b",
+      "label": "unknown",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "e_t6_c",
+      "from": "t6",
+      "to": "exit_c",
+      "label": "step == max_steps",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "e_t4_ok",
+      "from": "t4",
+      "to": "exit_ok",
+      "label": "待加：命中喊停",
+      "variant": "dashed",
+      "role": "branch",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "e_t6_t1",
+      "from": "t6",
+      "to": "t1",
+      "label": "下一圈 step+1",
+      "variant": "emphasis",
+      "role": "return",
+      "fromSide": "bottom",
+      "toSide": "bottom",
+      "channelY": 320,
+      "labelAt": [
+        660,
+        330
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "已落变换：问题 1–3",
+      "items": [
+        "T0 不再自己造 user，空入参当场 ValueError（问题1）",
+        "T1 每步调模型前先走 before_model 重绑定（问题2）",
+        "T3/T6 两处 append 后立即调 on_message，异常不吞（问题3）"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "下一刀：问题 4（T4 should_stop）",
+      "items": [
+        "现在 T3 到 invoke 之间直通，没有政策停止插槽",
+        "放进 T4 拦在唯一副作用之前，零工具执行",
+        "已拍板出口 E：status=\"ok\", stop_reason=\"stopped\"，理由放 error"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "最后拆雷：问题 5（撞线禁工具）",
+      "items": [
+        "现状：第 N 步仍传完整 tool_specs，要工具照常 invoke 后才出 max_steps",
+        "这就是孤儿副作用现场：工具跑了，结果模型永远读不到",
+        "问题 5 改为撞线步传空 specs，并重写 test_c / test_l"
+      ]
+    }
+  ]
+}
