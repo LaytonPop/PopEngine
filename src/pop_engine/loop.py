@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 
 from pop_engine.llm import LLMProvider
 from pop_engine.tools import ToolRegistry
-from pop_engine.types import Message, RunResult, StepEvent
+from pop_engine.types import LLMResponse, Message, RunResult, StepEvent
 
 type BeforeModel = Callable[[int, list[Message]], list[Message]]
 """T1 插槽的类型：`(step, messages) -> messages`。
@@ -28,6 +28,23 @@ type BeforeModel = Callable[[int, list[Message]], list[Message]]
 M4 第 2 关定形。三个决定都写进了 `run()` 的 docstring（插槽一节）：
 账本派重新绑定、每步都调包括第 1 步、返回 None 直接拒绝。
 """
+
+type OnMessage = Callable[[Message], None]
+"""T3/T6 插槽的类型：`(message) -> None`。
+
+账本写入回调：会话持久化（账本）逐条落盘 thread.jsonl、断点续跑。
+语义在 `run()` 的 docstring（观测点一节）—— 只报 loop 自己 append 的消息。
+"""
+
+type ShouldStop = Callable[[int, LLMResponse, Sequence[Message]], str | None]
+"""T4 插槽的类型：`(step, response, messages) -> reason | None`。
+
+循环熔断 / 策略早停：除 `max_steps` 硬上限外，按内容或状态决定整轮 run
+停不停（补的是「④ 停不下」那个洞）。返回非空理由就收工，`None` / `""` 继续。
+`messages` 是 `Sequence`（只读）而不是 `list` —— 它只做判断，不许改账本；
+想改账本是 T1 `before_model` 的事。
+"""
+
 
 
 def _elapsed_ms(started: float) -> float:
@@ -54,7 +71,8 @@ class AgentLoop:
         *,
         max_steps: int = 8,
         before_model: BeforeModel | None = None,
-        on_message: Callable[[Message], None] | None = None,
+        on_message: OnMessage | None = None,
+        should_stop: ShouldStop | None = None,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps 必须至少为 1")
@@ -63,6 +81,7 @@ class AgentLoop:
         self.max_steps = max_steps
         self.before_model = before_model
         self.on_message = on_message
+        self.should_stop = should_stop
 
     def run(self, initial_messages: Sequence[Message]) -> RunResult:
         """跑完一轮，返回结局。
@@ -133,6 +152,37 @@ class AgentLoop:
         钩子抛异常**不吞、不转**：与 before_model 同一哲学，引擎不替
         调用方翻译失败。挂上去的多半就是落盘回调，静默吞掉 = 账本缺了
         一行还假装完整 —— 账本撒谎比 run 崩溃可怕。
+
+        不挂钩子时零侵入，行为与没有这个插槽逐字节一致。
+
+        ── T4 插槽：should_stop（2026-11-30，M4 第 1 关）──
+
+        签名 `(step, response, messages) -> str | None`。返回**非空理由**就当场
+        收工（`ok/stopped`），返回 `None` 或 `""` 继续跑。
+
+        **位置是它的全部意义：拦在唯一有副作用的那一刻之前。** 调用点在模型
+        回复 append 之后、工具循环之前 —— 放错位置（比如挪到工具之后），
+        「拦」就退化成「事后通知」，工具已经跑完才喊停，副作用收不回来。
+        graph 那边写过同一句话：护栏必须在跑节点之前。
+
+        **只在 `tool_use` 步被问到**：`end_turn` 和 `unknown` 在前面的分支里
+        已经收工了，走不到这里。也就是说它管的是「还要不要再做一批动作」，
+        不是「模型说完了没有」。
+
+        **`stopped` 配 `ok`，不是 `failed`。** 正常结束有两种宣告者 ——
+        模型（end_turn）和政策（should_stop），两者都是 ok；失败只有一种：
+        没人喊停、被硬护栏拦下（异常 / unknown / max_steps）。这条也是
+        「撞线那步同时命中 should_stop 时报 stopped」能成立的前提：如果
+        stopped 恒等于 failed，把 failed/max_steps 换成 failed/stopped
+        只是换标签，政策就救不了场了。
+
+        **理由字符串放在 `RunResult.error` 里**（复用字段，不加新字段）。
+        `stopped` 下它的语义是「政策给的理由」，不是异常信息 —— 读的人要
+        靠 `stop_reason` 判断这是哪一种。
+
+        `messages` 参数是 `Sequence`（只读）：判停不需要改账本，想改走 T1。
+        钩子抛异常**不吞、不转**：不在 `provider.chat` 那个 try 里，
+        策略代码炸了就是炸了 —— 与另外两个插槽同一哲学。
 
         不挂钩子时零侵入，行为与没有这个插槽逐字节一致。
 
@@ -257,6 +307,21 @@ class AgentLoop:
                     error=f"模型以未建模的原因停下（stop_reason=unknown），第 {step} 步中止",
                     events=tuple(events),
                 )
+
+            # T4 插槽：拦在工具循环之前 —— 这是全 run 里唯一有副作用的那一刻，
+            # 放它后面「拦」就变成「事后通知」。语义详见 run() docstring 的 T4 一节。
+            if self.should_stop is not None:
+                reason = self.should_stop(step, response, messages)
+                if reason:
+                    return RunResult(
+                        status="ok",
+                        stop_reason="stopped",
+                        final_text="",
+                        messages=tuple(messages),
+                        steps=step,
+                        error=reason,
+                        events=tuple(events),
+                    )
 
             # 工具失败也会返回 ToolResult，这里不需要额外的 try/except
             for call in response.message.tool_calls:
