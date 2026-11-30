@@ -69,6 +69,34 @@ Projection（投影）是 Policy 规则的具体执行机制，指从 Ledger 中
 
 所以成熟的 Agent 系统，正是让账本负责"记住一切"的保真，让视图负责"关注当下"的效率，两者协同工作。
 
+## PopEngine 在 LVP 下的现状与路线
+
+把 LVP 往自己的项目上对——现状是「三层粘连」，M4 的四关正好是逐层显式化。
+
+**现状（M4 第 2 关落地后）：**
+
+| 层 | PopEngine 现状 |
+| --- | --- |
+| L（账本） | 还没有显式的消息账本。但 `events`（M2 起）已经是**行为侧**的半个账本：append-only、随 RunResult 交出、`--trace` 落 jsonl |
+| P（投影） | 第一个显式投影函数刚出现：`before_model`（`loop.py`，M4 第 2 关）。此前是恒等投影——messages 直接用，没有"投影"这个概念 |
+| V（视图） | loop 内部的 `messages` 列表。**它目前兼任账本**——和 KamaClaude 同病：L 和 V 粘在同一个列表上 |
+
+**M4 四关 = 逐层显式化：**
+
+| 关 | 动作 | LVP 语言下意味着 |
+| --- | --- | --- |
+| 第 1 关（已落） | `run` 只认消息、现场进 RunResult | V 的形状先钉死，为后面的显式化做准备 |
+| 第 2 关（已落） | `before_model` 插槽 | P 显式化：第一个投影函数 |
+| 第 3 关 | `on_message` 落盘 | L 显式化：thread.jsonl 逐条追加、每条带 ID |
+| 第 4 关 | 二级压缩 | 压缩 = L 里追加一条 compact 记录（带锚点），由 P 消费——pi 的 `CompactionEntry` 同款形态 |
+
+**两条从四家源码里验证过的判据：**
+
+1. **P 引用 L 只能用 ID 锚点，不能用位置。** KamaClaude 用 `prefill_len`（位置偏移，`runner.py:136`）切分落盘 → 压缩一发生位置就失义；pi 用 `firstKeptEntryId`、opencode 用 `keepID`（ID 锚点）→ 无洞。位置会漂移，ID 是账本里唯一稳定的主键。
+2. **压缩记录进 L、在 P 生效，而不是就地改写 V。** pi 连压缩动作本身都是账本里的一条条目（`session-manager.ts:91`，append-only 的极致）；waku 的解法不同但同构——它的存储在写入时就折叠了（`add_exchange`），磁盘从来不是逐条账本，所以「压缩与存储脱节」这个问题对它不存在。
+
+**粘连的代价（已验证，不是理论）：** KamaClaude 的 `context.messages` 兼任账本和视图——压缩改它（当视图用）、落盘切它（当账本用），于是 `context.messages[prefill_len:]` 在压缩发生后切出空，那一轮对话一条都没写进线程文件（`compactor.py:83` 换掉列表、`runner.py:193` 切片落盘，两处的"长度"不是同一个世界的）。洞不在"选错了派"，在粘连。
+
 ## 总结：LVP 的统一性
 
 LVP 的价值在于它清晰地划分了三个层次，并让它们各司其职：

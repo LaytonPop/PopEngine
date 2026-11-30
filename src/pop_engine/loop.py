@@ -54,6 +54,7 @@ class AgentLoop:
         *,
         max_steps: int = 8,
         before_model: BeforeModel | None = None,
+        on_message: Callable[[Message], None] | None = None,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps 必须至少为 1")
@@ -61,6 +62,7 @@ class AgentLoop:
         self.tools = tools
         self.max_steps = max_steps
         self.before_model = before_model
+        self.on_message = on_message
 
     def run(self, initial_messages: Sequence[Message]) -> RunResult:
         """跑完一轮，返回结局。
@@ -117,6 +119,22 @@ class AgentLoop:
         不动账本的证据 —— 证据在 `events`（M2 起累积），M4 第 3 关
         `on_message` 落盘后在线程文件里。不挂钩子时零侵入，
         行为与没有这个插槽逐字节一致。
+
+        ── T3/T6 观测点：on_message（2026-11-30，M4 第 1 关）──
+
+        只报告 loop 自己 append 的消息（assistant 回复、tool 结果），
+        append 之后立刻调，不攒批。**连本次的 user 输入都不触发**：
+        user 是调用方造的，调用方自己落盘；入参里的历史更不触发。
+        一句话：loop 只报告自己生产的东西。
+
+        它是账本写入回调 —— 第 3 关的 SessionStore 挂在它身上实现逐条
+        落盘。压缩不走这条通道：压缩是替换不是追加，第 4 关自有出路。
+
+        钩子抛异常**不吞、不转**：与 before_model 同一哲学，引擎不替
+        调用方翻译失败。挂上去的多半就是落盘回调，静默吞掉 = 账本缺了
+        一行还假装完整 —— 账本撒谎比 run 崩溃可怕。
+
+        不挂钩子时零侵入，行为与没有这个插槽逐字节一致。
 
         ── 预算语义（2026-11-12 钉死，M3 对比有效性的前提）──
 
@@ -211,6 +229,8 @@ class AgentLoop:
 
             # 先记录模型的请求，再记录工具的结果，保证结果有对应得到请求，先请求后结果的原因是因为
             messages.append(response.message)
+            if self.on_message is not None:
+                self.on_message(messages[-1])
 
             if response.stop_reason == "end_turn":
                 return RunResult(
@@ -271,6 +291,8 @@ class AgentLoop:
                         name=call.name,
                     )
                 )
+                if self.on_message is not None:
+                    self.on_message(messages[-1])
         # 最后一轮的工具仍会执行，但不会再发起超出预算的模型调用
         return RunResult(
             status="failed",
