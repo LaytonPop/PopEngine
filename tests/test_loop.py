@@ -100,7 +100,8 @@ def test_b_two_tool_calls_then_end_turn() -> None:
 def test_c_stop_at_max_steps() -> None:
     """模型永动机：到 max_steps 必须停，且模型调用次数绝不超过它。
 
-    （至于停下时最后那次 tool_use 有没有配到结果，是实现自由度，这里不钉。）
+    撞线那步撤走了工具说明书（M4 第 1 关问题 5），模型真违抗了也不执行 ——
+    工具零执行那条由 test_l 钉，这里只钉调用次数这条护栏。
     """
     forever = [
         assistant_tool_calls(ToolCall(id=f"call_{i}", name="add", arguments={"a": 1, "b": 1}))
@@ -115,6 +116,8 @@ def test_c_stop_at_max_steps() -> None:
     assert result.steps == 3
     assert len(provider.calls) == 3  # 护栏生效：绝不多要第 4 次
     assert result.messages[0].role == "user"
+    # 撞线步的违抗回复进账本，但后面没有跟任何 tool 结果 —— 现场末尾就是它
+    assert result.messages[-1].role == "assistant"
 
 
 # ---------------------------------------------------------------- 场景 D
@@ -317,22 +320,25 @@ def test_k_last_step_end_turn_still_succeeds() -> None:
     assert len(provider.calls) == 3
 
 
-def test_l_last_step_tool_use_leaves_an_orphan_side_effect() -> None:
-    """用满预算那一步还在要工具：工具照常执行，结果却喂不回模型。
+def test_l_last_step_has_no_tools_so_no_orphan() -> None:
+    """用满预算那一步不给工具：模型仍要了，引擎也不执行 → 孤儿副作用消失。
 
-    钉住一个真实存在、且**不好**的行为（2026-11-12 读代码发现）：
+    2026-11-12 这条测试钉的是**相反**的行为：撞线步照常执行工具，结果模型
+    永远读不到（"孤儿副作用"）。当时的理由是「M3 要保持两个引擎控制流形状
+    一致才比得公平」。
 
-        第 N 次调用返回 tool_calls
-        → loop 照常执行这批工具（副作用已发生，不可逆）
-        → 结果 append 进 messages
-        → 掉出 for，返回 failed/max_steps
-        → **那份工具结果，模型永远读不到**
+    2026-12-02（M4 第 1 关问题 5）那个理由已经消失 —— M3 早已收口，对比跑完了。
+    并且多了两条当年的设计里没有的代价：
 
-    为什么留着不修：修它要动控制流（最后一步不给工具，或允许一次只读收尾），
-    那是 M5 的事，M3 要保持两个引擎的控制流形状一致才比得公平。
-    但"留着"和"不知道"是两件事 —— 这条测试就是那句"我知道"。
+      ① `on_message` 落地后（问题 3），孤儿结果会逐条写进 thread.jsonl：
+         从"内存里的浪费"变成"账本上永久存在、永远没人读的一行"。
+         账本是 append-only 的，删不掉 —— 同一个缺陷，代价变了。
+      ② 撞线步拿到工具说明书本身就是对模型撒谎："你有这些工具"，它当然会要。
+         这不是模型的错，是引擎给了错误的承诺。
 
-    M5 的"重跑一次，副作用会不会执行两遍"那个问题，起点就在这。
+    现在的契约：撞线步 `step_specs = []` → 模型不该要；真要了也不执行，
+    当场 failed/max_steps。M5 的"重跑一次副作用会不会执行两遍"，
+    起点从"必然发生"变成"不会发生"。
     """
     counter = CountingTool()
 
@@ -348,18 +354,23 @@ def test_l_last_step_tool_use_leaves_an_orphan_side_effect() -> None:
     assert result.stop_reason == "max_steps"
     assert result.steps == 3
 
-    # 三次都执行了 —— 包括最后一次，它的产出没有任何人消费
-    assert len(counter.calls) == 3
+    # 只执行了前两次 —— 第 3 步是撞线步，撤了说明书，违抗了也不执行
+    assert len(counter.calls) == 2
 
-    # 现场里确实躺着那三条工具结果：数据在，只是没人读
+    # 现场里只有两条工具结果，且每条都配到了它的 tool_call_id
     tool_messages = [m for m in result.messages if m.role == "tool"]
-    assert len(tool_messages) == 3
+    assert len(tool_messages) == 2
     assert all("副作用已发生" in (m.content or "") for m in tool_messages)
+    assert [m.tool_call_id for m in tool_messages] == ["c0", "c1"]
 
-    # 事件层也看得见：最后一次 tool_end 和 max_steps 结局同时存在
+    # 事件层同样只有两次工具执行，最后一条 tool_end 停在第 2 步
     tool_ends = [e for e in result.events if e.kind == "tool_end"]
-    assert len(tool_ends) == 3
-    assert tool_ends[-1].step == 3
+    assert len(tool_ends) == 2
+    assert tool_ends[-1].step == 2
+
+    # 撞线那步"连开始都没有" —— 这是"孤儿消失"最直接的证据
+    # （不写这一条的话，一个"invoke 了但没记 tool_end"的实现也能过上面所有断言）
+    assert [e for e in result.events if e.kind == "tool_start" and e.step == 3] == []
 
 
 def test_l2_orphan_side_effect_is_only_at_the_boundary() -> None:
@@ -385,6 +396,27 @@ def test_l2_orphan_side_effect_is_only_at_the_boundary() -> None:
     # 第 2 次调用时，模型确实看见了上一次的工具结果
     second_messages, _ = provider.calls[1]
     assert any(m.role == "tool" for m in second_messages)
+
+
+def test_m_last_step_sees_empty_tool_specs() -> None:
+    """撞线那步传给 provider 的是空说明书 —— 这是孤儿消失的**因**。
+
+    test_l 验的是果（工具没执行）；这条验的是因（模型压根没被给工具）。
+    分开钉的理由：只验果的话，一个"给了工具但 invoke 前拦一道"的实现也能
+    全绿 —— 那种实现照样在对模型撒谎，只是把谎话变成了事后不认账。
+    """
+    forever = [
+        assistant_tool_calls(ToolCall(id=f"c{i}", name="count", arguments={})) for i in range(10)
+    ]
+    provider = ScriptedProvider(forever)
+    loop = AgentLoop(provider, ToolRegistry([CountingTool()]), max_steps=2)
+
+    loop.run([user_message("永动机")])
+
+    _, tools_step1 = provider.calls[0]
+    _, tools_step2 = provider.calls[1]
+    assert len(tools_step1) == 1  # 非撞线步：照常给说明书
+    assert tools_step2 == []  # 撞线步：撤走
 
 
 # ---------------------------------------------------------------- M4 第 2 关：T1 插槽

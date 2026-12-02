@@ -186,7 +186,7 @@ class AgentLoop:
 
         不挂钩子时零侵入，行为与没有这个插槽逐字节一致。
 
-        ── 预算语义（2026-11-12 钉死，M3 对比有效性的前提）──
+        ── 预算语义（2026-11-12 钉死；2026-12-02 补撞线禁工具）──
 
         `max_steps` 限的是**模型调用次数**，不是"成功次数"。第 N 次调用是
         **合法调用**，它跟前面 N-1 次没有任何区别。所以：
@@ -195,11 +195,17 @@ class AgentLoop:
             不是"end_turn 打赢了 max_steps"——根本没有两条规则在抢，
             是这次调用正当且答完了，没有理由判它失败。预算耗尽限制的是
             第 N+1 次，而它压根没发生。
-          · 第 N 次调用返回 tool_use   → 失败（failed/max_steps）。
-            注意：这批工具**已经执行了**，副作用不可逆，但结果模型读不到
-            （见 test_l 钉住的孤儿副作用）。M3 不修，M5 的"重跑会不会
-            执行两遍"那问要从这里起算。
+          · 第 N 次调用返回 tool_use   → 失败（failed/max_steps），**工具零执行**。
+            第 N 步不给工具说明书（`step_specs = tool_specs if step < max_steps
+            else []`），所以模型本来就不该要；真要了（训练惯性 / 违抗），引擎
+            也不执行 —— 孤儿副作用（工具跑了、结果没人读）在 M4 第 1 关问题 5
+            被消灭，`test_l` 从"钉住缺陷"改成了"钉住缺陷已消失"。
+            M5 的"重跑会不会执行两遍"那问，起点因此从"必然发生"变成"不会发生"。
           · 第 N 次调用抛异常 / 返回 unknown → 失败（error），不是"预算用完"。
+
+        **撞线那步的语义是"收官"，不是"再来一批"**：撤走工具说明书后，它只能
+        用手头信息作答 —— 要么 `end_turn`（ok），要么被 `should_stop` 判停
+        （ok/stopped）。"预算耗尽"因此从必然失败变成一次真正的收尾机会。
 
         **不要把这个结论泛化成"正常结束永远优先于所有护栏"。** 权限拒绝、
         用户中断、成本上限的检查时机和语义都不一样，各有各的规则，不能
@@ -222,9 +228,9 @@ class AgentLoop:
             raise ValueError("initial_messages 不能为空：run 不再替你造 user 消息")
         messages = list(initial_messages)
 
-        # 工具在一次 run 里不变，说明书只算一次。
-        # 提到循环外不只是省几个列表推导 —— 它同时钉死了一件事：
-        # 同一轮 run 里，模型每次看到的说明书必须一模一样。
+        # 工具在一次 run 里不变，完整说明书只算一次。
+        # 提到循环外不只是省几个列表推导 —— 它钉死了一件事：除撞线那步外，
+        # 每一步看到的说明书来自同一份快照，不会中途变脸。
         tool_specs = self.tools.specs()
 
         # 事件只在这里攒，序列化不归 loop 管 —— 它不认识 JSON，也不认识文件。
@@ -246,8 +252,13 @@ class AgentLoop:
                     )
                 messages = projected
 
+            # 撞线那步撤走说明书：模型没有工具可要，就不会产生"执行了却没人读"
+            # 的孤儿结果。空列表是安全的 —— provider 那边是 `if wire_tools:`，
+            # 不会发出非法的 "tools": []。语义详见 run() docstring 的预算语义一节。
+            step_specs = tool_specs if step < self.max_steps else []
+
             try:
-                response = self.provider.chat(list(messages), tool_specs)
+                response = self.provider.chat(list(messages), step_specs)
             except Exception as exc:
                 # 失败也要记：不然"这次 run 花了多久才炸"就无从谈起。
                 events.append(
@@ -322,6 +333,21 @@ class AgentLoop:
                         error=reason,
                         events=tuple(events),
                     )
+
+            # 撞线那步已经撤走了工具说明书。模型若仍然要工具（训练惯性 / 违抗），
+            # 不执行、不留孤儿：直接按预算耗尽收工。
+            # 放在 should_stop 之后是有意的 —— 政策有权先救场（问题 4 的优先级），
+            # 政策不喊停，才轮到"模型违抗禁工具"这条兜底。
+            if step == self.max_steps and response.message.tool_calls:
+                return RunResult(
+                    status="failed",
+                    stop_reason="max_steps",
+                    final_text="",
+                    messages=tuple(messages),
+                    steps=step,
+                    error=f"超过 max_steps={self.max_steps} 步仍未结束",
+                    events=tuple(events),
+                )
 
             # 工具失败也会返回 ToolResult，这里不需要额外的 try/except
             for call in response.message.tool_calls:
